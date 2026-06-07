@@ -1,131 +1,119 @@
 #!/usr/bin/env python3
 import sys
 import csv
-import requests
 from pathlib import Path
-import time
-import yfinance as yf
+from odf.opendocument import load
+from odf.table import Table, TableRow, TableCell
+from odf.text import P
 
 # Configuration
-tickers = {
-    "ACN", "VMFXX", "PIMIX", "VISAX", "VGIAX", "VWILX", "VTWNX",
-    "XOM", "WBD", "T", "AGTHX", "VTSAX", "VDIGX", "VSEQX",
-    "SPBO", "SPAXX", "PONAX", "VWIAX", "VFIAX", "VTI",
-}
+ods_file = Path("stock_prices.ods")
+csv_file = Path("stock_prices.csv")
+sheet_name = "Prices"
 
-finnhub_key = "xxx"  # GET FREE KEY FROM https://finnhub.io/
-out_csv = Path("stock_prices.csv")
-rate_delay = 1
-
-# Currently routing these through yfinance
-mutual_funds = tickers
+EXPECTED_COLUMNS = ["TICKER", "PRICE", "CHANGE", "CHANGE_PERCENT"]
 
 
-def check_dependencies():
-    if not finnhub_key:
-        print("WARNING: Finnhub API key is empty (yfinance will still work).")
-    return True
+def find_sheet(doc, name):
+    for sheet in doc.spreadsheet.getElementsByType(Table):
+        if sheet.getAttribute("name") == name:
+            return sheet
+    return None
 
 
-def calculate_changes(current_price, previous_close):
-    """Return absolute change and percent change."""
-    if previous_close is None or previous_close == 0:
-        return "", ""
+def make_cell(value):
+    cell = TableCell()
+    cell.setAttribute("valuetype", "string")
 
-    change = round(current_price - previous_close, 2)
-    change_percent = round((change / previous_close) * 100, 2)
+    p = P()
+    p.addText(str(value))
+    cell.addElement(p)
 
-    return change, change_percent
+    return cell
 
 
-def fetch_price_finnhub(ticker):
-    """Fetch price, absolute change, and percent change from Finnhub."""
-    url = f"https://finnhub.io/api/v1/quote?symbol={ticker}&token={finnhub_key}"
+def make_row(values):
+    row = TableRow()
+    for value in values:
+        row.addElement(make_cell(value))
+    return row
+
+
+def read_csv_rows(csv_path):
+    if not csv_path.exists():
+        raise FileNotFoundError(f"{csv_path} not found")
+
+    with csv_path.open("r", encoding="utf-8", newline="") as f:
+        reader = csv.reader(f)
+        rows = list(reader)
+
+    if not rows:
+        return []
+
+    # Skip CSV header row
+    return rows[1:]
+
+
+def csv_to_ods(csv_path, ods_path, sheet_name):
+    if not ods_path.exists():
+        print(f"ERROR: {ods_path} not found")
+        return False
 
     try:
-        resp = requests.get(url, timeout=10)
-        resp.raise_for_status()
-        data = resp.json()
-
-        price = data.get("c")
-        previous_close = data.get("pc")
-
-        if price is not None:
-            price = round(price, 2)
-            change, change_percent = calculate_changes(price, previous_close)
-            return price, change, change_percent, None
-
-        return None, "", "", "no price in response"
-
-    except requests.exceptions.RequestException as e:
-        return None, "", "", str(e)
-
-
-def fetch_price_yfinance(ticker):
-    """Fetch price, absolute change, and percent change from yfinance."""
-    try:
-        fund = yf.Ticker(ticker)
-        data = fund.history(period="5d")
-
-        if data.empty:
-            return None, "", "", "No price data available"
-
-        closes = data["Close"].dropna()
-
-        if closes.empty:
-            return None, "", "", "No close price data available"
-
-        price = round(closes.iloc[-1], 2)
-
-        change = ""
-        change_percent = ""
-
-        if len(closes) >= 2:
-            previous_close = closes.iloc[-2]
-            change, change_percent = calculate_changes(price, previous_close)
-
-        return price, change, change_percent, None
-
+        doc = load(str(ods_path))
     except Exception as e:
-        return None, "", "", str(e)
+        print(f"ERROR: Failed to open {ods_path}: {e}")
+        return False
 
+    sheet = find_sheet(doc, sheet_name)
 
-def fetch_price(ticker):
-    if ticker in mutual_funds:
-        return fetch_price_yfinance(ticker)
-    return fetch_price_finnhub(ticker)
+    if sheet is None:
+        print(f"ERROR: Sheet '{sheet_name}' not found in {ods_path}")
+        return False
+
+    try:
+        csv_rows = read_csv_rows(csv_path)
+    except Exception as e:
+        print(f"ERROR: Failed to read {csv_path}: {e}")
+        return False
+
+    # Clear all existing rows in Prices tab
+    existing_rows = sheet.getElementsByType(TableRow)
+    for row in reversed(existing_rows):
+        sheet.removeChild(row)
+
+    # Write clean four-column header
+    sheet.addElement(make_row(EXPECTED_COLUMNS))
+
+    # Write all four CSV columns: ticker, price, change, change percent
+    rows_written = 0
+
+    for csv_row in csv_rows:
+        if not csv_row:
+            continue
+
+        values = csv_row[:4]
+
+        # Pad missing columns if needed so every row has four columns
+        while len(values) < 4:
+            values.append("")
+
+        sheet.addElement(make_row(values))
+        rows_written += 1
+
+    try:
+        doc.save(str(ods_path))
+        print(f"Successfully updated {sheet_name} in {ods_path} ({rows_written} rows)")
+        return True
+    except Exception as e:
+        print(f"ERROR: Failed to save {ods_path}: {e}")
+        return False
 
 
 def main():
-    check_dependencies()
-
-    with out_csv.open("w", encoding="utf-8", newline="") as out:
-        writer = csv.writer(out)
-        writer.writerow(["TICKER", "PRICE", "CHANGE", "CHANGE_PERCENT"])
-
-        for i, ticker in enumerate(sorted(tickers)):
-            price, change, change_percent, err = fetch_price(ticker)
-
-            if price is not None:
-                writer.writerow([ticker, price, change, change_percent])
-                print(f"{ticker},{price},{change},{change_percent}")
-            else:
-                writer.writerow([ticker, "", "", ""])
-                print(f"{ticker},ERROR,{err}")
-
-            if i < len(tickers) - 1:
-                time.sleep(rate_delay)
-
-    print(f"\nUpdated {out_csv}")
+    return csv_to_ods(csv_file, ods_file, sheet_name)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1:
-        tickers = {
-            x.strip().upper()
-            for x in sys.argv[1].split(",")
-            if x.strip()
-        }
-        mutual_funds = tickers
-
-    main()"
+    if not main():
+        sys.exit(1)"
